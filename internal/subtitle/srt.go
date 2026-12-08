@@ -87,20 +87,26 @@ func TrimToDuration(cues []Cue, durationMS int) []Cue {
 }
 
 func FormatSRT(cues []Cue) string {
-	sort.SliceStable(cues, func(i, j int) bool {
-		return cues[i].StartMS < cues[j].StartMS
+	ordered := make([]Cue, len(cues))
+	copy(ordered, cues)
+	sort.SliceStable(ordered, func(i, j int) bool {
+		return ordered[i].StartMS < ordered[j].StartMS
 	})
 	var b strings.Builder
-	for idx, cue := range cues {
-		if cue.EndMS <= cue.StartMS {
+	seq := 0
+	for _, cue := range ordered {
+		start := max(0, cue.StartMS)
+		text := strings.TrimSpace(cue.Text)
+		if cue.EndMS <= start || text == "" {
 			continue
 		}
-		b.WriteString(fmt.Sprintf("%d\n", idx+1))
-		b.WriteString(formatTimestamp(cue.StartMS))
+		seq++
+		b.WriteString(fmt.Sprintf("%d\n", seq))
+		b.WriteString(formatTimestamp(start))
 		b.WriteString(" --> ")
 		b.WriteString(formatTimestamp(cue.EndMS))
 		b.WriteString("\n")
-		b.WriteString(strings.TrimSpace(cue.Text))
+		b.WriteString(text)
 		b.WriteString("\n\n")
 	}
 	return b.String()

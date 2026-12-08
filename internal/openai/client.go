@@ -43,6 +43,9 @@ func (c *Client) TranscribeSRT(ctx context.Context, audioPath, model, prompt, la
 	if err := writer.WriteField("response_format", "srt"); err != nil {
 		return "", err
 	}
+	if err := writer.WriteField("temperature", "0"); err != nil {
+		return "", err
+	}
 	if prompt != "" {
 		if err := writer.WriteField("prompt", prompt); err != nil {
 			return "", err
@@ -293,6 +296,9 @@ Input JSON:
 
 	translations := make(map[int]string, len(parsed.Translations))
 	for _, item := range parsed.Translations {
+		if subtitle.CleanCueText(item.Text) == "" {
+			return nil, fmt.Errorf("translation returned empty visible text for cue %d", item.ID)
+		}
 		translations[item.ID] = strings.TrimSpace(item.Text)
 	}
 	return translations, nil

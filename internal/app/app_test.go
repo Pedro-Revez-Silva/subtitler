@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
@@ -525,6 +526,94 @@ func TestScanAndProcessUsesARRSourcesAndJobLimit(t *testing.T) {
 	}
 }
 
+func TestProcessItemNormalizesOverlapsSpamAndWrapsOutput(t *testing.T) {
+	videoPath := writeVideo(t)
+	store := newStore(t)
+	app := testApp(config.Config{
+		DryRun:    false,
+		TempDir:   t.TempDir(),
+		OpenAI:    config.OpenAIConfig{APIKey: "test", TranscriptionModel: "whisper-1", TranslationModel: "gpt-test", MaxChunkSeconds: 1200},
+		Subtitles: config.SubtitleConfig{RequiredLanguages: []string{"en", "pt-PT"}, AudioLanguage: "en", Strategy: "missing_only", Output: config.OutputConfig{Title: "subtitler"}},
+	})
+	app.openai = &fakeSpeech{
+		transcriptionOutputs: []string{
+			"1\n00:00:01,000 --> 00:00:04,000\nWell, I don't think I can do anything about that time right now.\n\n" +
+				"2\n00:00:03,000 --> 00:00:05,000\nSecond overlapping cue.\n\n" +
+				"3\n00:00:06,000 --> 00:00:07,000\n[Music]\n\n" +
+				"4\n00:00:08,000 --> 00:00:13,000\nTrailing cue trimmed to media end.\n\n",
+		},
+		translationText: "Esta é uma tradução em português europeu que precisa de quebra equilibrada.",
+	}
+	if _, err := app.processItem(context.Background(), store, itemFor(videoPath)); err != nil {
+		t.Fatal(err)
+	}
+	enData, err := os.ReadFile(filepath.Join(filepath.Dir(videoPath), "Episode.subtitler.en.srt"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	enCues, err := subtitle.ParseSRT(string(enData))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(enCues) != 3 {
+		t.Fatalf("expected spam stripped and 3 cues kept, got %d:\n%s", len(enCues), string(enData))
+	}
+	if enCues[2].EndMS != 10_000 {
+		t.Fatalf("expected trailing cue trimmed to exact 10s duration, got %d", enCues[2].EndMS)
+	}
+	if err := subtitle.ValidateInvariants(enCues, 10_000); err != nil {
+		t.Fatalf("source invariants failed: %v", err)
+	}
+	if !strings.Contains(enCues[0].Text, "\n") {
+		t.Fatalf("expected long source line to wrap, got %q", enCues[0].Text)
+	}
+	ptData, err := os.ReadFile(filepath.Join(filepath.Dir(videoPath), "Episode.subtitler.pt-PT.pt.srt"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ptCues, err := subtitle.ParseSRT(string(ptData))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(ptCues) != 3 || ptCues[0].StartMS != enCues[0].StartMS || ptCues[0].EndMS != enCues[0].EndMS {
+		t.Fatalf("expected translated cues to preserve normalized timestamps: en=%#v pt=%#v", enCues, ptCues)
+	}
+	if !strings.Contains(ptCues[0].Text, "\n") {
+		t.Fatalf("expected translated line to wrap, got %q", ptCues[0].Text)
+	}
+}
+
+func TestProcessItemHandlesDurationProbeErrorAndRejectsInvalidOutputs(t *testing.T) {
+	videoPath := writeVideo(t)
+	store := newStore(t)
+	app := testApp(config.Config{
+		DryRun:    false,
+		TempDir:   t.TempDir(),
+		OpenAI:    config.OpenAIConfig{APIKey: "test", TranscriptionModel: "whisper-1", MaxChunkSeconds: 1200},
+		Subtitles: config.SubtitleConfig{RequiredLanguages: []string{"en"}, AudioLanguage: "en", Strategy: "missing_only", Output: config.OutputConfig{Title: "subtitler"}},
+	})
+	app.inspector = fakeInspector{durationErr: errors.New("probe failed")}
+	app.openai = &fakeSpeech{
+		transcriptionOutputs: []string{"1\n00:00:01,000 --> 00:00:02,000\n[Music]\n\n"},
+	}
+	didWork, err := app.processItem(context.Background(), store, itemFor(videoPath))
+	if !didWork || err == nil {
+		t.Fatalf("expected didWork=true and error for spam-only transcription, got didWork=%v err=%v", didWork, err)
+	}
+
+	app2 := testApp(config.Config{
+		DryRun:    false,
+		TempDir:   t.TempDir(),
+		OpenAI:    config.OpenAIConfig{APIKey: "test", TranscriptionModel: "whisper-1", TranslationModel: "gpt-test", MaxChunkSeconds: 1200},
+		Subtitles: config.SubtitleConfig{RequiredLanguages: []string{"pt-PT"}, AudioLanguage: "en", Strategy: "missing_only", Output: config.OutputConfig{Title: "subtitler"}},
+	})
+	app2.openai = &fakeSpeech{corruptTranslatedTiming: true}
+	didWork, err = app2.processItem(context.Background(), newStore(t), itemFor(videoPath))
+	if !didWork || err == nil {
+		t.Fatalf("expected didWork=true and invariant error for corrupt translated timing, got didWork=%v err=%v", didWork, err)
+	}
+}
+
 func TestAppLanguageHelpers(t *testing.T) {
 	if !sameLanguage("pt-PT", "por") || sameLanguage("auto", "en") {
 		t.Fatal("unexpected language equivalence")
@@ -554,14 +643,18 @@ func TestAppLanguageHelpers(t *testing.T) {
 }
 
 type fakeInspector struct {
-	audio     []media.AudioStream
-	subtitles []media.SubtitleStream
-	chunks    []media.Chunk
+	audio       []media.AudioStream
+	subtitles   []media.SubtitleStream
+	chunks      []media.Chunk
+	durationErr error
 }
 
 func (fakeInspector) CheckTools(context.Context) error { return nil }
 
-func (fakeInspector) DurationMS(context.Context, string) (int, error) {
+func (f fakeInspector) DurationMS(context.Context, string) (int, error) {
+	if f.durationErr != nil {
+		return 0, f.durationErr
+	}
 	return 10_000, nil
 }
 
@@ -593,11 +686,13 @@ func (fakeInspector) ExtractSubtitles(_ context.Context, _ string, outputs map[s
 }
 
 type fakeSpeech struct {
-	transcriptions         int
-	translations           int
-	transcriptionLanguages []string
-	transcriptionPrompts   []string
-	transcriptionOutputs   []string
+	transcriptions          int
+	translations            int
+	transcriptionLanguages  []string
+	transcriptionPrompts    []string
+	transcriptionOutputs    []string
+	translationText         string
+	corruptTranslatedTiming bool
 }
 
 func (f *fakeSpeech) TranscribeSRT(_ context.Context, _ string, _ string, prompt string, language string) (string, error) {
@@ -615,7 +710,14 @@ func (f *fakeSpeech) TranslateCues(_ context.Context, cues []subtitle.Cue, _ str
 	out := make([]subtitle.Cue, len(cues))
 	copy(out, cues)
 	for idx := range out {
-		out[idx].Text = "Ola."
+		if f.corruptTranslatedTiming {
+			out[idx].StartMS = -100
+		}
+		if f.translationText != "" {
+			out[idx].Text = fmt.Sprintf("%s %d", f.translationText, idx+1)
+		} else {
+			out[idx].Text = "Ola."
+		}
 	}
 	return out, nil
 }

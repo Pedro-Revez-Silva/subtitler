@@ -76,19 +76,24 @@ not a cue
 }
 
 func TestFormatSRTSortsSkipsInvalidAndClampsNegative(t *testing.T) {
-	output := FormatSRT([]Cue{
+	input := []Cue{
 		{Index: 1, StartMS: 5_000, EndMS: 4_000, Text: "skip"},
-		{Index: 2, StartMS: 2_000, EndMS: 3_000, Text: "second"},
-		{Index: 3, StartMS: -100, EndMS: 1_000, Text: "first"},
-	})
-	if strings.Contains(output, "skip") {
-		t.Fatalf("expected invalid cue to be skipped:\n%s", output)
+		{Index: 2, StartMS: -500, EndMS: -100, Text: "negative_only"},
+		{Index: 3, StartMS: 1_500, EndMS: 1_800, Text: "   "},
+		{Index: 4, StartMS: 2_000, EndMS: 3_000, Text: "second_a"},
+		{Index: 5, StartMS: 2_000, EndMS: 3_500, Text: "second_b"},
+		{Index: 6, StartMS: -100, EndMS: 1_000, Text: "first"},
 	}
-	if !strings.Contains(output, "00:00:00,000 --> 00:00:01,000") {
-		t.Fatalf("expected negative timestamp clamp:\n%s", output)
+	output := FormatSRT(input)
+	if strings.Contains(output, "skip") || strings.Contains(output, "negative_only") {
+		t.Fatalf("expected invalid cues to be skipped:\n%s", output)
 	}
-	if strings.Index(output, "first") > strings.Index(output, "second") {
-		t.Fatalf("expected cues sorted by time:\n%s", output)
+	want := "1\n00:00:00,000 --> 00:00:01,000\nfirst\n\n2\n00:00:02,000 --> 00:00:03,000\nsecond_a\n\n3\n00:00:02,000 --> 00:00:03,500\nsecond_b\n\n"
+	if output != want {
+		t.Fatalf("unexpected formatted SRT:\ngot:\n%s\nwant:\n%s", output, want)
+	}
+	if input[0].Text != "skip" {
+		t.Fatalf("expected FormatSRT not to mutate caller slice: %#v", input)
 	}
 }
 

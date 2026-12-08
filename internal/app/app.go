@@ -337,19 +337,25 @@ func (a *App) processItem(ctx context.Context, store *state.Store, item arr.Medi
 	if err != nil {
 		return true, err
 	}
-	if durationMS, err := a.inspector.DurationMS(ctx, item.Path); err != nil {
+	durationMS := 0
+	if probedDurationMS, err := a.inspector.DurationMS(ctx, item.Path); err != nil {
 		a.logger.Warn("could not determine media duration for subtitle trimming", "path", item.Path, "error", err)
 	} else {
+		durationMS = probedDurationMS
 		before := len(sourceCues)
 		sourceCues = subtitle.TrimToDuration(sourceCues, durationMS)
 		if len(sourceCues) != before {
 			a.logger.Info("trimmed subtitles to media duration", "path", item.Path, "before", before, "after", len(sourceCues))
 		}
-		sourceSRT = subtitle.FormatSRT(sourceCues)
 	}
 	if err := subtitle.ValidateGenerated(sourceCues); err != nil {
 		return true, err
 	}
+	sourceCues = subtitle.NormalizeCues(sourceCues, durationMS)
+	if err := subtitle.ValidateGenerated(sourceCues); err != nil {
+		return true, err
+	}
+	sourceSRT = subtitle.FormatSRT(sourceCues)
 
 	for _, language := range toGenerate {
 		outputCues := sourceCues
@@ -360,8 +366,11 @@ func (a *App) processItem(ctx context.Context, store *state.Store, item arr.Medi
 			if err != nil {
 				return true, err
 			}
-			outputCues = translatedCues
-			outputSRT = subtitle.FormatSRT(translatedCues)
+			outputCues = subtitle.PolishTranslatedCues(translatedCues)
+			if err := subtitle.ValidateInvariants(outputCues, durationMS); err != nil {
+				return true, err
+			}
+			outputSRT = subtitle.FormatSRT(outputCues)
 		}
 		if err := subtitle.ValidateGenerated(outputCues); err != nil {
 			return true, err

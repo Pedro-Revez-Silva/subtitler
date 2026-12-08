@@ -9,9 +9,46 @@ import csv
 import hashlib
 import io
 import os
+import re
 import statistics
 import subprocess
-from locales import ocr_language
+from locales import base_language, ocr_language
+from subquality import polish_ssa
+
+_OCR_GLUED_EN_I_RE = re.compile(
+    r"(^|[\s\-—\"'(‘“])\|(am|was|have|had|will|would|can|could|don['’]t|didn['’]t|"
+    r"know|think|want|need|miss|asked|mean|just|got|see|said|told|thought|swear|"
+    r"guess|hope|wish|went|came|did|do|love|hate|feel|hear|found|made|took|gave|"
+    r"keep|kept|left|met|put|ran|sat|sent|set|shot|showed|slept|spoke|spent|stood|"
+    r"tried|used|walked|watched|worked|wrote)\b"
+)
+_OCR_STANDALONE_PIPE_RE = re.compile(r"(^|[\s\-—\"'(‘“])\|(?=$|[\s'’.,!?;:\-\"'\)\]}])")
+_OCR_EN_TITLE_SEP_RE = re.compile(r"\b[A-Z][a-z]+\s+\|\s+[A-Z][a-z]+\b")
+_OCR_LEADING_PIPE_LOWER_RE = re.compile(r"(^|[\s\-—\"'(‘“])\|(?=[a-zà-öø-ÿ])")
+_OCR_EN_L_CONTRACTION_RE = re.compile(r"(^|[\s\-—\"'(‘“])l(['’])(m|ve|ll|d)\b")
+_OCR_DOUBLE_APOS_RE = re.compile(r"''|``")
+_OCR_MULTI_SPACE_RE = re.compile(r"[ \t]+")
+
+
+def clean_ocr_text(text, lang=""):
+    if not text:
+        return ""
+    value = str(text).replace("\t", " ").replace("\r", "")
+    is_en = False
+    if lang:
+        try:
+            is_en = base_language(lang) == "en"
+        except ValueError:
+            is_en = False
+    if is_en:
+        value = _OCR_GLUED_EN_I_RE.sub(r"\1I \2", value)
+        value = _OCR_EN_L_CONTRACTION_RE.sub(r"\1I\2\3", value)
+        if not _OCR_EN_TITLE_SEP_RE.search(value):
+            value = _OCR_STANDALONE_PIPE_RE.sub(r"\1I", value)
+    value = _OCR_LEADING_PIPE_LOWER_RE.sub(r"\1I", value)
+    value = _OCR_DOUBLE_APOS_RE.sub('"', value)
+    value = _OCR_MULTI_SPACE_RE.sub(" ", value).strip()
+    return value
 
 
 def integer(data):
@@ -134,14 +171,26 @@ def recognize(image, lang):
     if result.returncode:
         raise ValueError("local_ocr_unavailable")
     lines, confidence = {}, []
-    for row in csv.DictReader(io.StringIO(result.stdout.decode()), delimiter="\t"):
-        text = row.get("text", "").strip()
+    decoded = result.stdout.decode("utf-8", errors="replace")
+    for row in csv.DictReader(io.StringIO(decoded), delimiter="\t", quoting=csv.QUOTE_NONE):
+        level = row.get("level")
+        if level is not None and level != "5":
+            continue
+        text = (row.get("text") or "").replace("\t", " ").strip()
         if not text:
+            continue
+        try:
+            conf = float(row["conf"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        if conf < 0:
             continue
         key = (row["block_num"], row["par_num"], row["line_num"])
         lines.setdefault(key, []).append(text)
-        confidence.append(float(row["conf"]))
-    return "\\N".join(" ".join(line) for line in lines.values()), statistics.median(confidence) if confidence else 0
+        confidence.append(conf)
+    cleaned_lines = [clean_ocr_text(" ".join(line), lang) for line in lines.values()]
+    cleaned_lines = [line for line in cleaned_lines if line]
+    return "\\N".join(cleaned_lines), statistics.median(confidence) if confidence else 0
 
 
 def convert(path, output, lang, duration):
@@ -181,5 +230,10 @@ def convert(path, output, lang, duration):
             flush(entry)
     if not confidences or statistics.median(confidences) < 80:
         raise ValueError("low_confidence_ocr")
+    cues = polish_ssa(cues, duration_seconds=duration)
+    expected_bounds = [(c.start, c.end) for c in cues]
     cues.save(str(output), format_="srt")
+    reloaded = pysubs2.SSAFile.load(str(output))
+    if [(c.start, c.end) for c in reloaded] != expected_bounds:
+        raise ValueError("invalid_ocr_srt")
     return {"method": "local_tesseract", "median_confidence": statistics.median(confidences), "cues": len(cues)}

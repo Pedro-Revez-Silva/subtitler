@@ -33,6 +33,7 @@ func TestTranscribeSRTPostsMultipartRequest(t *testing.T) {
 		}
 		assertFormValue(t, r, "model", "whisper-1")
 		assertFormValue(t, r, "response_format", "srt")
+		assertFormValue(t, r, "temperature", "0")
 		assertFormValue(t, r, "prompt", "Movie context")
 		assertFormValue(t, r, "language", "en")
 		file, _, err := r.FormFile("file")
@@ -164,6 +165,25 @@ func TestTranslateCuesReturnsShapeErrors(t *testing.T) {
 	_, err := client.TranslateCues(context.Background(), []subtitle.Cue{{Index: 1, Text: "hi"}}, "gpt-test", "pt", "")
 	if err == nil {
 		t.Fatal("expected missing translation error")
+	}
+
+	var attempts atomic.Int32
+	markupServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if attempts.Add(1) == 1 {
+			_ = json.NewEncoder(w).Encode(responsesResponse{OutputText: `{"translations":[{"id":1,"text":"<i></i>"}]}`})
+			return
+		}
+		_ = json.NewEncoder(w).Encode(responsesResponse{OutputText: `{"translations":[{"id":1,"text":"Olá"}]}`})
+	}))
+	defer markupServer.Close()
+
+	client = New("test-key", markupServer.URL)
+	got, err := client.TranslateCues(context.Background(), []subtitle.Cue{{Index: 1, Text: "hi"}}, "gpt-test", "pt", "")
+	if err != nil {
+		t.Fatalf("expected retry to recover valid translation, got %v", err)
+	}
+	if len(got) != 1 || got[0].Text != "Olá" || attempts.Load() != 2 {
+		t.Fatalf("unexpected retry result got=%#v attempts=%d", got, attempts.Load())
 	}
 }
 

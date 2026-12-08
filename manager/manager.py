@@ -31,6 +31,7 @@ import uuid
 from scheduler import prepare, enqueue, drain, disk_resource, emit as queue_emit
 from mediawork import MediaAssets
 from locales import ambiguous, base_language, language, matches, normalize, text_language_supported
+from subquality import assert_invariants, polish_ssa, segment_words_to_cues
 
 logging.disable(logging.CRITICAL)  # third-party exceptions may contain credentials
 SUB_EXTS = {".srt", ".ass", ".ssa", ".vtt", ".sub", ".idx", ".sup"}
@@ -617,7 +618,7 @@ class Manager:
                 from pgs import convert
                 cache_dir = self.catalogue.root / "ocr"
                 cache_dir.mkdir(exist_ok=True)
-                key = hashlib.sha256((path + fingerprint(path) + str(stream["index"]) + lang).encode()).hexdigest()
+                key = hashlib.sha256(("ocr_v2:" + path + fingerprint(path) + str(stream["index"]) + lang).encode()).hexdigest()
                 output = cache_dir / (key + ".srt")
                 metadata = cache_dir / (key + ".json")
                 try:
@@ -665,19 +666,40 @@ class Manager:
                                                    or self.catalogue.deferred(item["Path"], fp, lang, sha, source)),
                               self.provider_health)
 
+    def _save_srt_checked(self, cues, path, duration):
+        expected_bounds = [(c.start, c.end) for c in cues]
+        cues.save(str(path), format_="srt")
+        reloaded = self.load(path, duration)
+        if [(c.start, c.end) for c in reloaded] != expected_bounds:
+            raise Review("invalid_subtitle")
+        return reloaded
+
     def transcribe(self, reference, lang, work, duration, source_language=None, translate=False):
         import pysubs2
         selected = base_language(source_language or lang)
-        segments, info = self.speech_model().transcribe(str(reference), language=selected or None,
-                                                      task="translate" if translate else "transcribe",
-                                                      vad_filter=True, word_timestamps=False, beam_size=5)
+        segments, info = self.speech_model().transcribe(
+            str(reference),
+            language=selected or None,
+            task="translate" if translate else "transcribe",
+            vad_filter=True,
+            vad_parameters={"min_silence_duration_ms": 500, "speech_pad_ms": 200},
+            word_timestamps=True,
+            condition_on_previous_text=False,
+            hallucination_silence_threshold=2.0,
+            repetition_penalty=1.1,
+            no_repeat_ngram_size=3,
+            compression_ratio_threshold=2.4,
+            log_prob_threshold=-1.0,
+            no_speech_threshold=0.6,
+            beam_size=5,
+        )
         cues = pysubs2.SSAFile()
-        for segment in segments:
-            if segment.no_speech_prob < 0.6 and segment.avg_logprob > -1.0:
-                cues.append(pysubs2.SSAEvent(start=round(segment.start * 1000), end=round(segment.end * 1000), text=segment.text.strip()))
+        for start_ms, end_ms, text in segment_words_to_cues(segments, duration_seconds=duration):
+            cues.append(pysubs2.SSAEvent(start=start_ms, end=end_ms, text=text))
+        cues = polish_ssa(cues, duration_seconds=duration, from_transcription=True)
         validate(cues, duration)
         output = work / "local-transcription.srt"
-        cues.save(str(output), format_="srt")
+        self._save_srt_checked(cues, output, duration)
         return output, {"source": "local_transcription", "source_id": "local:whisper-base:" + lang,
                         "translated_audio": translate, "source_audio_language": selected}
 
@@ -696,8 +718,17 @@ class Manager:
             raise Review("subtitle_language_detector_unavailable")
         if not detected or base_language(detected[0].lang) != expected or detected[0].prob < .8:
             raise Review("subtitle_language_mismatch")
+        preserve_clock = bool(provenance.get("derived_from_sha"))
+        from_transcription = provenance.get("source") in {"local_transcription", "paid_transcription"}
+        pre_duration = duration if max((c.end for c in cues), default=0) <= round(duration * 1000) else duration + 2
+        if not preserve_clock:
+            cues = polish_ssa(cues, duration_seconds=pre_duration, from_transcription=from_transcription, preserve_timestamps=False)
         normalized = work / "normalized.srt"
-        cues.save(str(normalized), format_="srt")
+        if not preserve_clock:
+            cues = self._save_srt_checked(cues, normalized, duration)
+            assert_invariants(cues, duration_seconds=pre_duration, preserve_timestamps=False)
+        else:
+            cues.save(str(normalized), format_="srt")
         aligned = work / "aligned.srt"
         tags = audio.get("tags", {})
         audio_lang = language(tags.get("language"), tags.get("title"))
@@ -716,7 +747,11 @@ class Manager:
             source_cues = self.load(source[1]["output"], duration)
             if [(c.start, c.end) for c in cues] != [(c.start, c.end) for c in source_cues]:
                 raise Review("translation_changed_verified_timestamps")
-            shutil.copy2(normalized, aligned)
+            cues = polish_ssa(cues, duration_seconds=duration, preserve_timestamps=True)
+            cues.save(str(aligned), format_="srt")
+            cues = self.load(aligned, duration)
+            if [(c.start, c.end) for c in cues] != [(c.start, c.end) for c in source_cues]:
+                raise Review("translation_changed_verified_timestamps")
             timing = {"method": "inherited_accepted_source_timestamps", "source_sha": source[0],
                       "source_verification": source[1].get("timing", {}), "content_proof": False}
             content = {"status": "translated_from_accepted_subtitle", "source_language": source_lang,
@@ -726,9 +761,26 @@ class Manager:
                 content = self.verify_words(reference, cues, lang, work)
                 if content["status"] == "verified_samples":
                     if timing is None:
-                        timing = {"method": "sampled_word_timestamps", "offset_seconds": 0, "framerate_scale": 1,
-                                  "content_proof": "three_samples"}
-                    shutil.copy2(normalized, aligned)
+                        if pre_duration == duration:
+                            shutil.copy2(normalized, aligned)
+                            timing = {"method": "sampled_word_timestamps", "offset_seconds": 0, "framerate_scale": 1,
+                                      "content_proof": "three_samples"}
+                        else:
+                            clipped = polish_ssa(cues, duration_seconds=duration, from_transcription=from_transcription, preserve_timestamps=False)
+                            if len(clipped) == len(cues):
+                                try:
+                                    clipped_cues = self._save_srt_checked(clipped, aligned, duration)
+                                except Review as error:
+                                    if str(error) != "partial_or_wrong_cut":
+                                        raise
+                                else:
+                                    assert_invariants(clipped_cues, duration_seconds=duration, preserve_timestamps=False)
+                                    if digest(aligned) != digest(normalized):
+                                        content = self.verify_words(reference, clipped_cues, lang, work)
+                                    if content["status"] == "verified_samples":
+                                        cues = clipped_cues
+                                        timing = {"method": "sampled_word_timestamps", "offset_seconds": 0, "framerate_scale": 1,
+                                                  "content_proof": "three_samples"}
             except Review as error:
                 if str(error) != "words_do_not_match_audio_timing":
                     raise
@@ -738,7 +790,8 @@ class Manager:
             if same_language and content["status"] == "mismatch":
                 timing = text_alignment(cues, content)
                 if timing:
-                    cues.save(str(aligned), format_="srt")
+                    cues = polish_ssa(cues, duration_seconds=duration, from_transcription=from_transcription, preserve_timestamps=False)
+                    self._save_srt_checked(cues, aligned, duration)
             if timing is None:
                 try:
                     timing = self.sync(reference, normalized, aligned)
@@ -752,6 +805,9 @@ class Manager:
                     timing = self.sync(source[1]["output"], normalized, aligned)
                     timing["reference_sha"] = source[0]
             cues = self.load(aligned, duration)
+            cues = polish_ssa(cues, duration_seconds=duration, from_transcription=from_transcription, preserve_timestamps=False)
+            cues = self._save_srt_checked(cues, aligned, duration)
+            assert_invariants(cues, duration_seconds=duration, preserve_timestamps=False)
             if same_language and self.cfg.get("verify_words"):
                 try:
                     content = self.verify_words(reference, cues, lang, work)
@@ -760,6 +816,7 @@ class Manager:
                 except Exception:
                     raise Review("local_word_verifier_unavailable") from None
         structure = validate(cues, duration)
+        assert_invariants(cues, duration_seconds=duration, preserve_timestamps=preserve_clock)
         if same_language and self.cfg.get("verify_words"):
             if content["status"] == "mismatch":
                 raise Review("words_do_not_match_audio_timing", {"verification": content})
@@ -934,6 +991,7 @@ class Manager:
                     cues = self.load(source["output"], duration)
                     for cue, text in zip(cues, paid.translate(cues, lang, item.get("Context", ""))):
                         cue.text = text
+                    cues = polish_ssa(cues, duration_seconds=duration, preserve_timestamps=True)
                     output = work / "translated.srt"
                     cues.save(str(output), format_="srt")
                     provenance = {"source": "paid_translation", "source_id": source_id,
@@ -971,13 +1029,17 @@ class Manager:
                          "-t", str(seconds), "-ac", "1", "-ar", "16000", "-b:a", "64k", str(clip)])
                     content = paid.transcribe(clip, seconds, source_lang, identity, translate=translate_audio)
                 chunk = pysubs2.SSAFile.from_string(content, format_="srt")
+                chunk_limit_ms = round(seconds * 1000)
                 for cue in chunk:
-                    cue.start += offset * 1000
-                    cue.end += offset * 1000
+                    s = max(0, cue.start)
+                    e = min(cue.end, chunk_limit_ms)
+                    cue.start = s + offset * 1000
+                    cue.end = e + offset * 1000
                     cues.append(cue)
+            cues = polish_ssa(cues, duration_seconds=duration, from_transcription=True)
             validate(cues, duration)
             output = work / "paid-transcription.srt"
-            cues.save(str(output), format_="srt")
+            self._save_srt_checked(cues, output, duration)
             return self.publish(item, fp, lang, output, {"source": "paid_transcription", "source_id": "paid:whisper-1:" + lang},
                                 reference, audio, duration, work)
         except (PaidUnavailable, Review) as error:
