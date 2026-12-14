@@ -3,8 +3,8 @@ module github.com/Pedro-Revez-Silva/subtitler
 go 1.27.4
 
 require (
-	github.com/getsentry/sentry-go v0.50.0
-	golang.org/x/text v0.44.0
+	github.com/getsentry/sentry-go v0.50.1
+	golang.org/x/text v0.45.0
 	gopkg.in/yaml.v3 v3.0.1
 )
 
